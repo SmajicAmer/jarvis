@@ -1,0 +1,248 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Write app source
+        run: |
+          mkdir -p app/src/main/java/com/jarvis app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.jarvis'
+            compileSdk 34
+            defaultConfig { applicationId 'com.jarvis'; minSdk 28; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="shot">Lets JARVIS take a screenshot when you ask.</string></resources>
+          EOF
+          cat > app/src/main/res/xml/shot.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityFeedbackType="feedbackGeneric" android:description="@string/shot"/>
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+            </queries>
+            <application android:label="JARVIS" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".Shot" android:exported="false" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/shot"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/jarvis/Shot.java <<'EOF'
+          package com.jarvis;
+          import android.accessibilityservice.AccessibilityService;
+          import android.view.accessibility.AccessibilityEvent;
+          public class Shot extends AccessibilityService {
+            static Shot me;
+            protected void onServiceConnected() { me = this; }
+            public void onDestroy() { me = null; super.onDestroy(); }
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/Main.java <<'EOF'
+          package com.jarvis;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.speech.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class Main extends Activity implements RecognitionListener {
+            static final int CYAN = 0xff00e5ff;
+            SpeechRecognizer ear;
+            boolean listening;
+            TextView log;
+            Button mic;
+            Handler h = new Handler(Looper.getMainLooper());
+            Runnable again = () -> { if (listening) listen(); };
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setBackgroundColor(Color.BLACK);
+              box.setPadding(32, 32, 32, 32);
+              box.addView(new Hud(this), new LinearLayout.LayoutParams(-1, 0, 2));
+              mic = button(box, "Start listening", v -> toggle());
+              button(box, "Take screenshot", v -> shot());
+              button(box, "Change wake word", v -> {
+                EditText in = new EditText(this);
+                new AlertDialog.Builder(this).setTitle("New wake word").setView(in)
+                  .setPositiveButton("Save", (d, i) -> {
+                    String w = in.getText().toString().trim().toLowerCase();
+                    if (!w.isEmpty()) { getPreferences(0).edit().putString("wake", w).apply(); say("Wake word: " + w); }
+                  }).show();
+              });
+              EditText cmd = new EditText(this);
+              cmd.setHint("open youtube");
+              cmd.setSingleLine();
+              cmd.setTextColor(Color.WHITE);
+              cmd.setHintTextColor(Color.GRAY);
+              box.addView(cmd);
+              button(box, "Run", v -> { run(cmd.getText().toString(), false); cmd.setText(""); });
+              log = new TextView(this);
+              log.setTextColor(CYAN);
+              ScrollView s = new ScrollView(this);
+              s.addView(log);
+              box.addView(s, new LinearLayout.LayoutParams(-1, 0, 1));
+              setContentView(box);
+              say("Ready. Say \"" + wake() + " open youtube\".");
+            }
+
+            Button button(LinearLayout box, String text, View.OnClickListener c) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setTextColor(CYAN);
+              b.setOnClickListener(c);
+              box.addView(b);
+              return b;
+            }
+            String wake() { return getPreferences(0).getString("wake", "jarvis"); }
+            void say(String m) { log.setText(m + "\n" + log.getText()); }
+
+            void run(String text, boolean needWake) {
+              String t = text.toLowerCase().trim(), w = wake();
+              if (t.equals(w) || t.startsWith(w + " ")) t = t.substring(w.length()).trim();
+              else if (needWake) return;
+              if (t.isEmpty()) say("Yes? Say the wake word and command together.");
+              else if (t.contains("screenshot") || t.contains("screen shot")) shot();
+              else if (t.startsWith("open ")) open(t.substring(5));
+              else say("Unknown command: " + t);
+            }
+
+            void open(String name) {
+              PackageManager pm = getPackageManager();
+              Intent all = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              String exact = null, partial = null;
+              for (ResolveInfo r : pm.queryIntentActivities(all, 0)) {
+                String label = r.loadLabel(pm).toString().toLowerCase();
+                if (label.equals(name)) exact = r.activityInfo.packageName;
+                else if (label.contains(name)) partial = r.activityInfo.packageName;
+              }
+              String pkg = exact != null ? exact : partial;
+              Intent go = pkg == null ? null : pm.getLaunchIntentForPackage(pkg);
+              if (go == null) say("No app called " + name);
+              else { say("Opening " + name); startActivity(go); }
+            }
+
+            void shot() {
+              if (Shot.me == null) {
+                say("Turn on JARVIS under Accessibility > Installed apps.");
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+              } else h.postDelayed(() -> {
+                if (Shot.me != null) Shot.me.performGlobalAction(Shot.GLOBAL_ACTION_TAKE_SCREENSHOT);
+              }, 500);
+            }
+
+            void toggle() {
+              if (listening) { stop(); return; }
+              if (checkSelfPermission("android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1);
+                say("Allow the microphone, then tap Start again.");
+                return;
+              }
+              if (!SpeechRecognizer.isRecognitionAvailable(this)) { say("No speech service on this phone."); return; }
+              ear = SpeechRecognizer.createSpeechRecognizer(this);
+              ear.setRecognitionListener(this);
+              listening = true;
+              mic.setText("Stop listening");
+              listen();
+            }
+            void listen() {
+              ear.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US"));
+            }
+            void stop() {
+              listening = false;
+              h.removeCallbacks(again);
+              if (ear != null) { ear.destroy(); ear = null; }
+              mic.setText("Start listening");
+            }
+            protected void onStop() { super.onStop(); stop(); }
+
+            public void onResults(Bundle r) {
+              ArrayList<String> words = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+              if (words != null && !words.isEmpty()) { say("Heard: " + words.get(0)); run(words.get(0), true); }
+              h.postDelayed(again, 400);
+            }
+            public void onError(int e) {
+              if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) stop();
+              else { h.removeCallbacks(again); h.postDelayed(again, 800); }
+            }
+            public void onReadyForSpeech(Bundle b) {}
+            public void onBeginningOfSpeech() {}
+            public void onRmsChanged(float v) {}
+            public void onBufferReceived(byte[] b) {}
+            public void onEndOfSpeech() {}
+            public void onPartialResults(Bundle b) {}
+            public void onEvent(int t, Bundle b) {}
+
+            class Hud extends View {
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              String stats = "";
+              long read;
+              Hud(Context c) { super(c); }
+              protected void onDraw(Canvas c) {
+                long now = SystemClock.uptimeMillis();
+                if (now - read > 1000) {
+                  read = now;
+                  ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+                  ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(m);
+                  Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  stats = "RAM " + (100 - m.availMem * 100 / m.totalMem) + "%   Battery "
+                    + bat.getIntExtra("level", 0) * 100 / bat.getIntExtra("scale", 100) + "%   "
+                    + bat.getIntExtra("temperature", 0) / 10 + "°C";
+                }
+                float x = getWidth() / 2f, y = getHeight() / 2f, r = Math.min(x, y) * 0.75f;
+                p.setStyle(Paint.Style.STROKE);
+                p.setColor(CYAN);
+                p.setStrokeWidth(6);
+                for (int i = 0; i < 3; i++) {
+                  float q = r - i * r / 7, a = now / (12f + i * 6) * (i == 1 ? -1 : 1);
+                  c.drawArc(x - q, y - q, x + q, y + q, a, 100, false, p);
+                  c.drawArc(x - q, y - q, x + q, y + q, a + 180, 100, false, p);
+                }
+                p.setStyle(Paint.Style.FILL);
+                p.setTextAlign(Paint.Align.CENTER);
+                p.setTextSize(r / 6);
+                c.drawText("J.A.R.V.I.S", x, y, p);
+                p.setTextSize(36);
+                c.drawText(stats, x, getHeight() - 10, p);
+                postInvalidateOnAnimation();
+              }
+            }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
