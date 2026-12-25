@@ -1,0 +1,296 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Write app source
+        run: |
+          mkdir -p app/src/main/java/com/jarvis
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.jarvis'
+            compileSdk 34
+            defaultConfig { applicationId 'com.jarvis'; minSdk 28; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="JARVIS" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/jarvis/Main.java <<'EOF'
+          package com.jarvis;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.speech.*;
+          import android.speech.tts.TextToSpeech;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          
+          public class Main extends Activity implements RecognitionListener {
+            static final int CYAN = 0xff00e5ff;
+            SpeechRecognizer ear;
+            TextToSpeech tts;
+            boolean listening;
+            float level;
+            TextView log;
+            Button mic;
+            Handler h = new Handler(Looper.getMainLooper());
+            Runnable again = () -> { if (listening) listen(); };
+          
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().setStatusBarColor(Color.BLACK);
+              getWindow().setNavigationBarColor(Color.BLACK);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setBackgroundColor(Color.BLACK);
+              box.setPadding(32, 24, 32, 24);
+              box.addView(new Hud(this), new LinearLayout.LayoutParams(-1, 0, 3));
+              mic = button(box, "START LISTENING", v -> toggle());
+              button(box, "CHANGE WAKE WORD", v -> {
+                EditText in = new EditText(this);
+                new AlertDialog.Builder(this).setTitle("New wake word").setView(in)
+                  .setPositiveButton("Save", (d, i) -> {
+                    String w = in.getText().toString().trim().toLowerCase();
+                    if (!w.isEmpty()) { getPreferences(0).edit().putString("wake", w).apply(); say("Wake word changed to " + w); }
+                  }).show();
+              });
+              EditText cmd = new EditText(this);
+              cmd.setHint("> type a command");
+              cmd.setSingleLine();
+              cmd.setTypeface(Typeface.MONOSPACE);
+              cmd.setTextColor(Color.WHITE);
+              cmd.setHintTextColor(0xff3a7f8c);
+              cmd.setBackground(frame());
+              cmd.setPadding(28, 24, 28, 24);
+              box.addView(cmd);
+              button(box, "EXECUTE", v -> { run(cmd.getText().toString(), false); cmd.setText(""); });
+              log = new TextView(this);
+              log.setTextColor(CYAN);
+              log.setTypeface(Typeface.MONOSPACE);
+              ScrollView s = new ScrollView(this);
+              s.addView(log);
+              box.addView(s, new LinearLayout.LayoutParams(-1, 0, 1));
+              setContentView(box);
+              tts = new TextToSpeech(this, status -> {
+                if (status != TextToSpeech.SUCCESS) return;
+                tts.setLanguage(Locale.UK);
+                tts.setPitch(0.85f);
+                tts.setSpeechRate(1.05f);
+                say("Jarvis online. At your service.");
+              });
+            }
+          
+            GradientDrawable frame() {
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(0xff03141a);
+              g.setStroke(3, CYAN);
+              g.setCornerRadius(12);
+              return g;
+            }
+            Button button(LinearLayout box, String text, View.OnClickListener c) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setTextColor(CYAN);
+              b.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+              b.setLetterSpacing(0.15f);
+              b.setBackground(frame());
+              b.setOnClickListener(c);
+              LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+              lp.setMargins(0, 8, 0, 8);
+              box.addView(b, lp);
+              return b;
+            }
+            String wake() { return getPreferences(0).getString("wake", "jarvis"); }
+            void note(String m) { log.setText("> " + m + "\n" + log.getText()); }
+            void say(String m) {
+              note(m);
+              if (tts != null) tts.speak(m, TextToSpeech.QUEUE_FLUSH, null, "j");
+            }
+            Intent battery() { return registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED)); }
+            int percent() { Intent i = battery(); return i.getIntExtra("level", 0) * 100 / i.getIntExtra("scale", 100); }
+          
+            void run(String text, boolean needWake) {
+              String t = text.toLowerCase().trim(), w = wake();
+              if (t.equals(w) || t.startsWith(w + " ")) t = t.substring(w.length()).trim();
+              else if (needWake) return;
+              if (t.isEmpty() || t.equals("hello")) say("Yes? How can I help?");
+              else if (t.contains("time")) say("It is " + android.text.format.DateFormat.getTimeFormat(this).format(new Date()));
+              else if (t.contains("battery")) say("Battery is at " + percent() + " percent");
+              else if (t.contains("who are you")) say("I am Jarvis, your personal assistant.");
+              else if (t.startsWith("open ")) open(t.substring(5));
+              else say("Sorry, I do not know that command.");
+            }
+          
+            void open(String name) {
+              PackageManager pm = getPackageManager();
+              Intent all = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              String exact = null, partial = null;
+              for (ResolveInfo r : pm.queryIntentActivities(all, 0)) {
+                String label = r.loadLabel(pm).toString().toLowerCase();
+                if (label.equals(name)) exact = r.activityInfo.packageName;
+                else if (label.contains(name)) partial = r.activityInfo.packageName;
+              }
+              String pkg = exact != null ? exact : partial;
+              Intent go = pkg == null ? null : pm.getLaunchIntentForPackage(pkg);
+              if (go == null) say("I could not find " + name);
+              else { say("Opening " + name); startActivity(go); }
+            }
+          
+            void toggle() {
+              if (listening) { stop(); return; }
+              if (checkSelfPermission("android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1);
+                note("Allow the microphone, then tap Start again.");
+                return;
+              }
+              if (!SpeechRecognizer.isRecognitionAvailable(this)) { say("No speech service on this phone."); return; }
+              ear = SpeechRecognizer.createSpeechRecognizer(this);
+              ear.setRecognitionListener(this);
+              listening = true;
+              mic.setText("STOP LISTENING");
+              listen();
+            }
+            void listen() {
+              // wait while talking, so he does not hear himself
+              if (tts != null && tts.isSpeaking()) { h.postDelayed(again, 300); return; }
+              ear.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US"));
+            }
+            void stop() {
+              listening = false;
+              level = 0;
+              h.removeCallbacks(again);
+              if (ear != null) { ear.destroy(); ear = null; }
+              mic.setText("START LISTENING");
+            }
+            protected void onStop() { super.onStop(); stop(); }
+            protected void onDestroy() { tts.shutdown(); super.onDestroy(); }
+          
+            public void onResults(Bundle r) {
+              ArrayList<String> words = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+              if (words != null && !words.isEmpty()) { note("Heard: " + words.get(0)); run(words.get(0), true); }
+              h.postDelayed(again, 600);
+            }
+            public void onError(int e) {
+              if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) stop();
+              else { h.removeCallbacks(again); h.postDelayed(again, 800); }
+            }
+            public void onRmsChanged(float v) { level = Math.max(0, v); }
+            public void onReadyForSpeech(Bundle b) {}
+            public void onBeginningOfSpeech() {}
+            public void onBufferReceived(byte[] b) {}
+            public void onEndOfSpeech() {}
+            public void onPartialResults(Bundle b) {}
+            public void onEvent(int t, Bundle b) {}
+          
+            class Hud extends View {
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              int ram, bat, temp;
+              long read;
+              Hud(Context c) { super(c); p.setTypeface(Typeface.MONOSPACE); p.setTextAlign(Paint.Align.CENTER); }
+          
+              void line(float width, int color) {
+                p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(width); p.setColor(color);
+              }
+              void text(Canvas c, String s, float x, float y, float size, int color) {
+                p.setStyle(Paint.Style.FILL); p.setTextSize(size); p.setColor(color);
+                c.drawText(s, x, y, p);
+              }
+              void arc(Canvas c, float x, float y, float r, float start, float sweep) {
+                c.drawArc(x - r, y - r, x + r, y + r, start, sweep, false, p);
+              }
+          
+              protected void onDraw(Canvas c) {
+                long now = SystemClock.uptimeMillis();
+                if (now - read > 1000) {
+                  read = now;
+                  ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+                  ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(m);
+                  ram = (int) (100 - m.availMem * 100 / m.totalMem);
+                  bat = percent();
+                  temp = battery().getIntExtra("temperature", 0) / 10;
+                }
+                int w = getWidth(), ht = getHeight();
+                p.clearShadowLayer();
+                line(1, 0x2200e5ff);
+                for (int x = 0; x < w; x += 60) c.drawLine(x, 0, x, ht, p);
+                for (int y = 0; y < ht; y += 60) c.drawLine(0, y, w, y, p);
+          
+                float x = w / 2f, y = ht * 0.38f, r = Math.min(w / 2f, ht * 0.36f) * 0.95f;
+                boolean talking = tts != null && tts.isSpeaking();
+                p.setShadowLayer(18, 0, 0, CYAN);
+                line(3, CYAN);
+                for (int a = 0; a < 360; a += 6) {
+                  double q = Math.toRadians(a + now / 90.0);
+                  float in = a % 30 == 0 ? r * 0.9f : r * 0.95f;
+                  c.drawLine(x + in * (float) Math.cos(q), y + in * (float) Math.sin(q),
+                             x + r * (float) Math.cos(q), y + r * (float) Math.sin(q), p);
+                }
+                line(10, CYAN);
+                for (int i = 0; i < 3; i++) arc(c, x, y, r * 0.82f, now / 14f + i * 120, 70);
+                line(4, 0xff0b8fa3);
+                for (int i = 0; i < 2; i++) arc(c, x, y, r * 0.68f, -now / 8f + i * 180, 130);
+                float beat = talking ? (float) Math.abs(Math.sin(now / 90.0)) * 0.1f
+                  : level / 100f + (float) Math.sin(now / 400.0) * 0.02f;
+                line(5, CYAN);
+                c.drawCircle(x, y, r * (0.45f + beat), p);
+                text(c, "J.A.R.V.I.S", x, y + r * 0.04f, r * 0.14f, Color.WHITE);
+                text(c, talking ? "SPEAKING" : listening ? "LISTENING" : "STANDBY", x, y + r * 0.22f, r * 0.08f, CYAN);
+          
+                float by = ht * 0.8f;
+                line(5, CYAN);
+                for (int i = 0; i < 31; i++) {
+                  float amp = talking || listening
+                    ? (float) Math.abs(Math.sin(now / 120.0 + i * 0.7)) * (talking ? 30 : 6 + level * 3) : 3;
+                  float bx = x + (i - 15) * w / 40f;
+                  c.drawLine(bx, by - amp, bx, by + amp, p);
+                }
+                String[] names = {"RAM " + ram + "%", "POWER " + bat + "%", "TEMP " + temp + "°C"};
+                int[] values = {ram, bat, temp * 2};
+                for (int i = 0; i < 3; i++) {
+                  float left = w * i / 3f + 16, right = w * (i + 1) / 3f - 16, low = ht - 16;
+                  text(c, names[i], (left + right) / 2, low - 24, 30, Color.WHITE);
+                  line(8, 0xff0b4a57);
+                  c.drawLine(left, low, right, low, p);
+                  line(8, CYAN);
+                  c.drawLine(left, low, left + (right - left) * Math.min(values[i], 100) / 100f, low, p);
+                }
+                postInvalidateOnAnimation();
+              }
+            }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
